@@ -1,23 +1,19 @@
 """
 ================================================================================
- src/model.py: YOUR IMPLEMENTATION GOES HERE (learning exercise)
+ src/model.py: calibrated spike/drop predictor
 ================================================================================
 
-This file is a SKELETON. Every function/class below has its final signature so that
-`src/train.py` and `tests/test_pipeline.py` can import it, but each body raises
-NotImplementedError. Work through them in order:
+Four pieces, each documented below with the maths behind it:
 
-    1. CalibratedMTGPredictor   the network                     (≈ 15 lines)
-    2. brier_score_loss         the training loss                (≈ 4 lines)
-    3. expected_calibration_error   the calibration metric         (≈ 15 lines)
-    4. compute_flip_ev          turning probabilities into a decision (≈ 8 lines)
+    1. CalibratedMTGPredictor       the network (features -> 3 logits)
+    2. brier_score_loss             the training loss (rewards honest probabilities)
+    3. expected_calibration_error   the calibration metric
+    4. compute_flip_ev              turning probabilities into a post-fee $ decision
 
-When you finish one, run:
+Verify:
     pytest tests/test_pipeline.py -k model -v
-The model tests skip themselves while a function still raises NotImplementedError and
-start running (and must pass) as soon as you implement it.
 
-Then train for real:
+Train and predict:
     python -m src.train train
     python -m src.train predict --top 20
 
@@ -30,7 +26,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F  # noqa: F401  (you'll want F.softmax / F.one_hot / F.gelu)
+import torch.nn.functional as F
 
 N_CLASSES = 3
 CLASS_NAMES = ["Drop >20%", "Stable", "Spike >20%"]
@@ -91,13 +87,21 @@ class CalibratedMTGPredictor(nn.Module):
         n_classes: int = N_CLASSES,
     ) -> None:
         super().__init__()
-        # TODO (steps a–e): store sizes and define your layers here.
-        raise NotImplementedError("TODO: implement me")
+        self.in_features = in_features
+        self.n_classes = n_classes
+
+        self.net = nn.Sequential(
+            nn.Linear(in_features, hidden1),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden1, hidden2),
+            nn.GELU(),
+            nn.Linear(hidden2, n_classes),  # raw logits: no activation here
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x: (batch, in_features) float32  →  logits: (batch, n_classes)."""
-        # TODO (step f)
-        raise NotImplementedError("TODO: implement me")
+        return self.net(x)
 
 
 # =============================================================================
@@ -142,8 +146,9 @@ def brier_score_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tenso
     Trade-off: its gradients are weaker for very wrong predictions, so it can train
     slower than cross-entropy. Watch the learning curves.
     """
-    # TODO: steps 1–3
-    raise NotImplementedError("TODO: implement me")
+    probs = F.softmax(logits, dim=1)                                   # (N, K)
+    one_hot = F.one_hot(targets, num_classes=logits.shape[1]).to(probs.dtype)
+    return ((probs - one_hot) ** 2).sum(dim=1).mean()
 
 
 # =============================================================================
@@ -192,8 +197,24 @@ def expected_calibration_error(
     a model that always says "Stable, 90%" can score a low ECE while being useless
     for finding spikes. That's why train.py logs Brier, ECE, AND per-class stats.
     """
-    # TODO: steps 1–5
-    raise NotImplementedError("TODO: implement me")
+    with torch.no_grad():
+        n = len(targets)
+        if n == 0:
+            return 0.0
+        confidence, prediction = probs.max(dim=1)
+        correct = (prediction == targets).to(probs.dtype)
+
+        edges = torch.linspace(0, 1, n_bins + 1, device=probs.device)
+        ece = torch.zeros((), dtype=probs.dtype, device=probs.device)
+        for lo, hi in zip(edges[:-1], edges[1:]):
+            in_bin = (confidence > lo) & (confidence <= hi)
+            count = int(in_bin.sum())
+            if count == 0:
+                continue  # empty bin: nothing to compare (and avoids 0/0)
+            acc = correct[in_bin].mean()
+            conf = confidence[in_bin].mean()
+            ece += (count / n) * (acc - conf).abs()
+        return float(ece)
 
 
 # =============================================================================
@@ -254,5 +275,15 @@ def compute_flip_ev(
     cheap cards and is another reason the pipeline ignores sub-$3 cards), or use the
     model's own conditional mean return per class instead of fixed g and l.
     """
-    # TODO: steps 1–3
-    raise NotImplementedError("TODO: implement me")
+    if len(probs) != 3:
+        raise ValueError(f"expected [p_drop, p_stable, p_spike], got {len(probs)} values")
+    if abs(sum(probs) - 1.0) > 1e-4:
+        raise ValueError(f"probabilities must sum to 1 (got {sum(probs):.6f}); softmax first")
+    p_drop, p_stable, p_spike = (float(p) for p in probs)
+    P, keep = current_price, 1.0 - fee_rate  # fraction of the sale price you actually receive
+
+    profit_spike = P * (1 + expected_gain) * keep - P
+    profit_stable = P * keep - P
+    profit_drop = P * (1 - expected_loss) * keep - P
+
+    return float(p_spike * profit_spike + p_stable * profit_stable + p_drop * profit_drop)
